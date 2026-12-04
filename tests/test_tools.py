@@ -135,6 +135,30 @@ async def test_tools_handlers() -> None:
 
 
 @pytest.mark.asyncio
+async def test_server_registers_mcp2_handlers() -> None:
+    import mcp.types as types
+
+    server = mcp_server.server_instance()
+    assert not hasattr(server, "list_tools")
+    caps = server.create_initialization_options().capabilities
+    assert caps.tools is not None
+    assert caps.resources is not None
+    assert caps.prompts is not None
+
+    listed = await server.get_request_handler("tools/list").handler(None, None)
+    names = {tool.name for tool in listed.tools}
+    assert "ping" in names
+    assert "search_read" in names
+
+    called = await server.get_request_handler("tools/call").handler(
+        None, types.CallToolRequestParams(name="ping", arguments={})
+    )
+    assert called.is_error is False
+    assert called.structured_content["uid"] == 7
+    assert called.structured_content["server_version"] == "17.0"
+
+
+@pytest.mark.asyncio
 async def test_mutation_requires_confirmation() -> None:
     with pytest.raises(OdooSecurityError, match="confirm=true"):
         await mcp_server.handle_write(

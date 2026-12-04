@@ -8,7 +8,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator
 from http import HTTPStatus
-from typing import Any, cast
+from typing import Any
 
 from .config import Settings
 from .errors import OdooError, OdooRPCError
@@ -456,8 +456,6 @@ def server_instance():  # type: ignore[no-untyped-def]
     import mcp.types as types
     from mcp.server import Server
 
-    s = Server("odoo")
-
     # Helper to ensure inputSchema has type: object at root
     def wrap_schema(schema: dict[str, Any]) -> dict[str, Any]:
         if not schema:
@@ -466,9 +464,20 @@ def server_instance():  # type: ignore[no-untyped-def]
             schema["type"] = "object"
         return schema
 
-    # Tools definitions and dispatcher
-    @s.list_tools()  # type: ignore[no-untyped-call]
-    async def _list_tools():  # type: ignore[no-untyped-def]
+    def tool_result(payload: dict[str, Any], *, is_error: bool = False) -> types.CallToolResult:
+        return types.CallToolResult(
+            content=[
+                types.TextContent(
+                    type="text",
+                    text=json.dumps(payload, default=str, ensure_ascii=False),
+                )
+            ],
+            structured_content=payload,
+            is_error=is_error,
+        )
+
+    # Tools definitions and dispatcher. mcp>=2 registers these on Server().
+    async def _list_tools(_ctx: Any, _params: Any) -> types.ListToolsResult:
         tools = [
             types.Tool(
                 name="ping",
@@ -606,16 +615,18 @@ def server_instance():  # type: ignore[no-untyped-def]
         settings = get_settings()
         hidden_in_read_only = {"create", "write", "copy", "load", "unlink", "call_method"}
         hidden_dangerous = {"unlink", "load", "call_method"}
-        return [
+        visible = [
             tool
             for tool in tools
             if tool.name not in settings.disabled_tools_set
             and (not settings.read_only or tool.name not in hidden_in_read_only)
             and (settings.enable_dangerous_tools or tool.name not in hidden_dangerous)
         ]
+        return types.ListToolsResult(tools=visible)
 
-    @s.call_tool(validate_input=True)  # type: ignore[misc]
-    async def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    async def _call_tool(_ctx: Any, params: Any) -> types.CallToolResult:
+        name = str(params.name)
+        arguments = dict(params.arguments or {})
         req_id = request_id()
         handlers: dict[str, Any] = {
             "models_list": handle_models_list,
@@ -643,14 +654,15 @@ def server_instance():  # type: ignore[no-untyped-def]
         }
         try:
             if name == "ping":
-                return (await handle_ping()).model_dump()
+                return tool_result((await handle_ping()).model_dump())
             if name == "call_method":
-                return (await handle_call_method(arguments)).model_dump()
+                return tool_result((await handle_call_method(arguments)).model_dump())
             if name in dict_handlers:
                 result = await dict_handlers[name](arguments)
-                return result if isinstance(result, dict) else result.model_dump()
+                payload = result if isinstance(result, dict) else result.model_dump()
+                return tool_result(payload)
             if name in handlers:
-                return cast(dict[str, Any], (await handlers[name](arguments)).model_dump())
+                return tool_result((await handlers[name](arguments)).model_dump())
             raise OdooRPCError(f"Unknown tool: {name}", code="unknown_tool")
         except OdooError as exc:
             logger.warning(
@@ -662,81 +674,104 @@ def server_instance():  # type: ignore[no-untyped-def]
                     "error_code": exc.code,
                 },
             )
-            return exc.to_mcp_error(request_id=req_id)
+            return tool_result(exc.to_mcp_error(request_id=req_id), is_error=True)
+
+    def resource_text(uri: str, payload: dict[str, Any]) -> types.ReadResourceResult:
+        return types.ReadResourceResult(
+            contents=[
+                types.TextResourceContents(
+                    uri=uri,
+                    mime_type="application/json",
+                    text=json.dumps(payload, default=str, ensure_ascii=False),
+                )
+            ]
+        )
 
     # Resources
-    @s.list_resources()  # type: ignore[no-untyped-call]
-    async def _list_resources():  # type: ignore[no-untyped-def]
-        return [
-            types.Resource(
-                uri="odoo://version",  # type: ignore[arg-type]
-                name="Odoo Version",
-                description="Version serveur + db + uid",
-            ),
-            types.Resource(
-                uri="odoo://models",  # type: ignore[arg-type]
-                name="Odoo Models",
-                description="Liste des modèles (TTL 60s)",
-            ),
-        ]
+    async def _list_resources(_ctx: Any, _params: Any) -> types.ListResourcesResult:
+        return types.ListResourcesResult(
+            resources=[
+                types.Resource(
+                    uri="odoo://version",
+                    name="Odoo Version",
+                    description="Version serveur + db + uid",
+                ),
+                types.Resource(
+                    uri="odoo://models",
+                    name="Odoo Models",
+                    description="Liste des modèles (TTL 60s)",
+                ),
+            ]
+        )
 
-    @s.list_resource_templates()  # type: ignore[no-untyped-call]
-    async def _list_resource_templates():  # type: ignore[no-untyped-def]
-        return [
-            types.ResourceTemplate(
-                uriTemplate="odoo://schema/{model}",
-                name="Odoo Model Schema",
-                description="Schéma détaillé d'un modèle",
-            ),
-        ]
+    async def _list_resource_templates(
+        _ctx: Any, _params: Any
+    ) -> types.ListResourceTemplatesResult:
+        return types.ListResourceTemplatesResult(
+            resource_templates=[
+                types.ResourceTemplate(
+                    uriTemplate="odoo://schema/{model}",
+                    name="Odoo Model Schema",
+                    description="Schéma détaillé d'un modèle",
+                ),
+            ]
+        )
 
-    @s.read_resource()  # type: ignore[no-untyped-call, misc]
-    async def _read_resource(uri: str) -> str:
+    async def _read_resource(_ctx: Any, params: Any) -> types.ReadResourceResult:
+        uri = str(params.uri)
         if uri == "odoo://version":
             version = await run_client_call("version")
             uid = await asyncio.to_thread(lambda: get_client().uid)
-            payload = {
-                "server_version": version.get("server_version"),
-                "db": get_settings().db,
-                "uid": uid,
-            }
-            return json.dumps(payload)
+            return resource_text(
+                uri,
+                {
+                    "server_version": version.get("server_version"),
+                    "db": get_settings().db,
+                    "uid": uid,
+                },
+            )
         if uri == "odoo://models":
             total, items = await run_client_call("models_list", limit=100, offset=0)
-            payload = {"total": total, "items": items}
-            return json.dumps(payload)
+            return resource_text(uri, {"total": total, "items": items})
         if uri.startswith("odoo://schema/"):
             model = uri.split("/", 2)[2]
             assert_model_allowed(get_settings(), model)
             fields = await run_client_call("fields_get", model)
-            return json.dumps({"model": model, "fields": fields})
+            return resource_text(uri, {"model": model, "fields": fields})
         raise OdooRPCError(f"Unknown resource: {uri}")
 
     # Prompts
-    @s.list_prompts()  # type: ignore[no-untyped-call]
-    async def _list_prompts():  # type: ignore[no-untyped-def]
-        return [
-            types.Prompt(
-                name="make_search_read_prompt",
-                description="Décrire un besoin et produire un appel odoo.search_read",
-                arguments=[
-                    types.PromptArgument(name="model", description="Modèle Odoo concerné"),
-                    types.PromptArgument(name="goal_description", description="Objectif métier"),
-                ],
-            ),
-            types.Prompt(
-                name="write_values_prompt",
-                description="Préparer un dictionnaire values pour create/write (types, relations)",
-                arguments=[
-                    types.PromptArgument(name="model", description="Modèle Odoo"),
-                    types.PromptArgument(name="goal_description", description="Contexte/objectif"),
-                ],
-            ),
-        ]
+    async def _list_prompts(_ctx: Any, _params: Any) -> types.ListPromptsResult:
+        return types.ListPromptsResult(
+            prompts=[
+                types.Prompt(
+                    name="make_search_read_prompt",
+                    description="Décrire un besoin et produire un appel odoo.search_read",
+                    arguments=[
+                        types.PromptArgument(name="model", description="Modèle Odoo concerné"),
+                        types.PromptArgument(
+                            name="goal_description", description="Objectif métier"
+                        ),
+                    ],
+                ),
+                types.Prompt(
+                    name="write_values_prompt",
+                    description=(
+                        "Préparer un dictionnaire values pour create/write (types, relations)"
+                    ),
+                    arguments=[
+                        types.PromptArgument(name="model", description="Modèle Odoo"),
+                        types.PromptArgument(
+                            name="goal_description", description="Contexte/objectif"
+                        ),
+                    ],
+                ),
+            ]
+        )
 
-    @s.get_prompt()  # type: ignore[no-untyped-call, misc]
-    async def _get_prompt(name: str, args: dict[str, str] | None):  # type: ignore[no-untyped-def]
-        args = args or {}
+    async def _get_prompt(_ctx: Any, params: Any) -> types.GetPromptResult:
+        name = str(params.name)
+        args = dict(params.arguments or {})
         if name == "make_search_read_prompt":
             messages = [
                 types.PromptMessage(
@@ -786,7 +821,16 @@ def server_instance():  # type: ignore[no-untyped-def]
             return types.GetPromptResult(messages=messages)
         raise OdooRPCError(f"Unknown prompt: {name}")
 
-    return s
+    return Server(
+        "odoo",
+        on_list_tools=_list_tools,
+        on_call_tool=_call_tool,
+        on_list_resources=_list_resources,
+        on_list_resource_templates=_list_resource_templates,
+        on_read_resource=_read_resource,
+        on_list_prompts=_list_prompts,
+        on_get_prompt=_get_prompt,
+    )
 
 
 class BearerTokenASGIApp:
