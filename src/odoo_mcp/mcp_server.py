@@ -11,9 +11,12 @@ from http import HTTPStatus
 from typing import Any
 
 from .config import Settings
+from .entra import EntraVerifier, authorize_bearer, bearer_from_scope
+from .entra_jwt import GatewayConfigError, KeyServiceError, TokenError
 from .errors import OdooError, OdooRPCError
 from .logging import setup_logging
 from .odoo_client import OdooClient, OdooClientConfig
+from .request_context import get_user_bearer, reset_user_bearer, set_user_bearer
 from .schemas import (
     CallMethodIn,
     CallMethodOut,
@@ -86,12 +89,22 @@ def get_client() -> OdooClient:
             password=s.password,
             timeout=s.timeout,
             verify_ssl=s.verify_ssl,
+            gateway_path=s.mcp_gateway_path,
+            delegate_users=s.mcp_delegate_users,
         )
         _client = OdooClient(cfg)
         uid = _client.authenticate()
         v = _client.version()
         logger.info("client.init", extra={"uid": uid, "version": v.get("server_version")})
     return _client
+
+
+def caller_uid() -> int:
+    client = get_client()
+    if get_settings().mcp_delegate_users and get_user_bearer():
+        identity = client.gateway_whoami()
+        return int(identity["uid"])
+    return client.uid
 
 
 async def run_client_call(method_name: str, *args: Any, **kwargs: Any) -> Any:
@@ -128,7 +141,7 @@ def enforce_records_limit(settings: Settings, count: int) -> None:
 async def handle_ping() -> PingOut:
     req_id = request_id()
     version = await run_client_call("version")
-    uid = await asyncio.to_thread(lambda: get_client().uid)
+    uid = await asyncio.to_thread(caller_uid)
     logger.info("ping", extra={"request_id": req_id, "version": version.get("server_version")})
     return PingOut(server_version=str(version.get("server_version")), uid=uid)
 
@@ -721,7 +734,7 @@ def server_instance():  # type: ignore[no-untyped-def]
         uri = str(params.uri)
         if uri == "odoo://version":
             version = await run_client_call("version")
-            uid = await asyncio.to_thread(lambda: get_client().uid)
+            uid = await asyncio.to_thread(caller_uid)
             return resource_text(
                 uri,
                 {
@@ -834,32 +847,50 @@ def server_instance():  # type: ignore[no-untyped-def]
 
 
 class BearerTokenASGIApp:
-    def __init__(self, app: Any, token: str | None) -> None:
+    def __init__(
+        self,
+        app: Any,
+        settings: Settings,
+        verifier: EntraVerifier | None,
+    ) -> None:
         self.app = app
-        self.token = token
+        self.settings = settings
+        self.verifier = verifier
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if not self.token or scope.get("type") != "http":
+        if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
-        headers = {key.lower(): value for key, value in scope.get("headers", [])}
-        expected = f"Bearer {self.token}".encode()
-        if headers.get(b"authorization") == expected:
-            await self.app(scope, receive, send)
+        try:
+            presented = bearer_from_scope(scope)
+            forwarded = authorize_bearer(presented, self.settings, self.verifier)
+        except (KeyServiceError, GatewayConfigError) as exc:
+            await _reject(send, HTTPStatus.SERVICE_UNAVAILABLE, str(exc))
             return
-        await send(
-            {
-                "type": "http.response.start",
-                "status": HTTPStatus.UNAUTHORIZED,
-                "headers": [(b"content-type", b"application/json")],
-            }
-        )
-        await send(
-            {
-                "type": "http.response.body",
-                "body": b'{"error":"missing or invalid bearer token"}',
-            }
-        )
+        except TokenError as exc:
+            await _reject(send, HTTPStatus.UNAUTHORIZED, str(exc))
+            return
+        handle = set_user_bearer(forwarded)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            reset_user_bearer(handle)
+
+
+async def _reject(send: Any, status: HTTPStatus, message: str) -> None:
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": [(b"content-type", b"application/json")],
+        }
+    )
+    await send(
+        {
+            "type": "http.response.body",
+            "body": json.dumps({"error": message}).encode(),
+        }
+    )
 
 
 class StreamableHTTPASGIApp:
@@ -870,7 +901,11 @@ class StreamableHTTPASGIApp:
         await self.session_manager.handle_request(scope, receive, send)
 
 
-def create_http_app(settings: Settings | None = None) -> Any:
+def create_http_app(
+    settings: Settings | None = None,
+    *,
+    entra_verifier: EntraVerifier | None = None,
+) -> Any:
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
     from mcp.server.transport_security import TransportSecuritySettings
     from starlette.applications import Starlette
@@ -878,6 +913,8 @@ def create_http_app(settings: Settings | None = None) -> Any:
     from starlette.routing import Route
 
     settings = settings or get_settings()
+    if settings.mcp_delegate_users and entra_verifier is None:
+        entra_verifier = EntraVerifier.from_settings(settings)
     server = server_instance()  # type: ignore[no-untyped-call]
     security_settings = TransportSecuritySettings(
         allowed_hosts=settings.mcp_allowed_hosts_list,
@@ -889,7 +926,11 @@ def create_http_app(settings: Settings | None = None) -> Any:
         stateless=settings.mcp_stateless_http,
         security_settings=security_settings,
     )
-    mcp_app = BearerTokenASGIApp(StreamableHTTPASGIApp(session_manager), settings.mcp_auth_token)
+    mcp_app = BearerTokenASGIApp(
+        StreamableHTTPASGIApp(session_manager),
+        settings,
+        entra_verifier,
+    )
 
     async def healthz(_request: Any) -> JSONResponse:
         return JSONResponse({"status": "ok", "transport": "streamable-http"})

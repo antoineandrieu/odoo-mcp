@@ -28,6 +28,7 @@ class FakeSettings:
     max_records = 500
     max_payload_bytes = 262_144
     max_report_bytes = 20_000_000
+    mcp_delegate_users = False
 
     @property
     def disabled_tools_set(self) -> set[str]:

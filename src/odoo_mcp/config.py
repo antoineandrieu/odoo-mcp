@@ -1,9 +1,19 @@
 from __future__ import annotations
 
+import re
 from typing import Literal
 
-from pydantic import AliasChoices, AnyHttpUrl, Field, ValidationInfo, field_validator
+from pydantic import (
+    AliasChoices,
+    AnyHttpUrl,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_TENANT_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
 class Settings(BaseSettings):
@@ -43,9 +53,7 @@ class Settings(BaseSettings):
         "stdio",
         validation_alias=AliasChoices("ODOO_MCP_TRANSPORT", "MCP_TRANSPORT", "ODOO_TRANSPORT"),
     )
-    mcp_host: str = Field(
-        "127.0.0.1", validation_alias=AliasChoices("ODOO_MCP_HOST", "MCP_HOST")
-    )
+    mcp_host: str = Field("127.0.0.1", validation_alias=AliasChoices("ODOO_MCP_HOST", "MCP_HOST"))
     mcp_port: int = Field(
         8765, ge=1, le=65535, validation_alias=AliasChoices("ODOO_MCP_PORT", "MCP_PORT")
     )
@@ -59,12 +67,30 @@ class Settings(BaseSettings):
     mcp_auth_token: str | None = Field(
         None, validation_alias=AliasChoices("ODOO_MCP_AUTH_TOKEN", "MCP_AUTH_TOKEN")
     )
+    mcp_delegate_users: bool = Field(
+        False,
+        validation_alias=AliasChoices("ODOO_MCP_DELEGATE_USERS", "MCP_DELEGATE_USERS"),
+    )
+    entra_tenant_id: str = Field(
+        "",
+        validation_alias=AliasChoices("ODOO_ENTRA_TENANT_ID", "ENTRA_TENANT_ID"),
+    )
+    entra_audience: str = Field(
+        "",
+        validation_alias=AliasChoices("ODOO_ENTRA_AUDIENCE", "ENTRA_AUDIENCE"),
+    )
+    entra_scope: str = Field(
+        "",
+        validation_alias=AliasChoices("ODOO_ENTRA_SCOPE", "ENTRA_SCOPE"),
+    )
+    mcp_gateway_path: str = Field(
+        "/mcp/call",
+        validation_alias=AliasChoices("ODOO_MCP_GATEWAY_PATH", "MCP_GATEWAY_PATH"),
+    )
     mcp_allowed_hosts: str = Field(
         "127.0.0.1,localhost", validation_alias=AliasChoices("ODOO_MCP_ALLOWED_HOSTS")
     )
-    mcp_allowed_origins: str = Field(
-        "", validation_alias=AliasChoices("ODOO_MCP_ALLOWED_ORIGINS")
-    )
+    mcp_allowed_origins: str = Field("", validation_alias=AliasChoices("ODOO_MCP_ALLOWED_ORIGINS"))
 
     @field_validator("db", "username", "password")
     @classmethod
@@ -97,6 +123,11 @@ class Settings(BaseSettings):
             "mcp_stateless_http": self.mcp_stateless_http,
             "mcp_json_response": self.mcp_json_response,
             "mcp_auth_token": "***" if self.mcp_auth_token else None,
+            "mcp_delegate_users": self.mcp_delegate_users,
+            "entra_tenant_id": self.entra_tenant_id,
+            "entra_audience": self.entra_audience,
+            "entra_scope": self.entra_scope,
+            "mcp_gateway_path": self.mcp_gateway_path,
             "mcp_allowed_hosts": self.mcp_allowed_hosts,
             "mcp_allowed_origins": self.mcp_allowed_origins,
         }
@@ -105,12 +136,35 @@ class Settings(BaseSettings):
     def disabled_tools_set(self) -> set[str]:
         return {tool.strip() for tool in self.disabled_tools.split(",") if tool.strip()}
 
-    @field_validator("mcp_path")
+    @field_validator("entra_tenant_id")
+    @classmethod
+    def tenant_is_guid(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if cleaned and _TENANT_ID.fullmatch(cleaned) is None:
+            raise ValueError("ODOO_ENTRA_TENANT_ID must be the Entra tenant GUID")
+        return cleaned
+
+    @field_validator("mcp_path", "mcp_gateway_path")
     @classmethod
     def path_starts_with_slash(cls, value: str) -> str:
-        if not value.startswith("/"):
-            raise ValueError("mcp_path must start with '/'")
+        if not value.startswith("/") or value.startswith("//"):
+            raise ValueError("path must start with a single '/'")
         return value
+
+    @model_validator(mode="after")
+    def delegate_requires_entra(self) -> Settings:
+        if self.mcp_delegate_users and (
+            not self.entra_tenant_id or not self.entra_audience.strip()
+        ):
+            raise ValueError(
+                "ODOO_ENTRA_TENANT_ID and ODOO_ENTRA_AUDIENCE are required "
+                "when ODOO_MCP_DELEGATE_USERS is true"
+            )
+        return self
+
+    @property
+    def entra_audiences(self) -> list[str]:
+        return [item.strip() for item in self.entra_audience.split(",") if item.strip()]
 
     @property
     def mcp_allowed_hosts_list(self) -> list[str]:

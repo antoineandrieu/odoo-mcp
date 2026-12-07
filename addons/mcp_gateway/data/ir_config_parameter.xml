@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <data noupdate="1">
+        <record id="param_read_only" model="ir.config_parameter">
+            <field name="key">mcp_gateway.read_only</field>
+            <field name="value">True</field>
+        </record>
+    </data>
+</odoo>

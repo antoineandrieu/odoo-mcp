@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="res_config_settings_view_form" model="ir.ui.view">
+        <field name="name">mcp.gateway.settings</field>
+        <field name="model">res.config.settings</field>
+        <field name="inherit_id" ref="base_setup.res_config_settings_view_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//form" position="inside">
+                <app string="MCP Gateway" name="mcp_gateway">
+                    <block title="Microsoft Entra">
+                        <setting string="Tenant ID" help="Directory ID of the Entra tenant already used by the Odoo provider named Entra.">
+                            <field name="mcp_gateway_tenant_id" placeholder="00000000-0000-0000-0000-000000000000"/>
+                        </setting>
+                        <setting string="Audience" help="Application ID URI or client ID expected in the access token aud claim. Comma-separated values are accepted.">
+                            <field name="mcp_gateway_audience"/>
+                        </setting>
+                        <setting string="Scope" help="Optional. When set, the access token scp claim must include this scope. The Entra app must also emit preferred_username or email.">
+                            <field name="mcp_gateway_scope" placeholder="access_as_user"/>
+                        </setting>
+                        <setting string="Read only" help="Block create, write, unlink and other mutations. Leave this on until Copilot access is proven.">
+                            <field name="mcp_gateway_read_only"/>
+                        </setting>
+                        <setting string="Extra methods" help="Comma-separated method names allowed in addition to writes, only when read only is off. Names starting with _ are refused.">
+                            <field name="mcp_gateway_allowed_methods"/>
+                        </setting>
+                    </block>
+                </app>
+            </xpath>
+        </field>
+    </record>
+</odoo>

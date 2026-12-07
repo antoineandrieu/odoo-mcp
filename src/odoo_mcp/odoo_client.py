@@ -18,7 +18,15 @@ from tenacity import (
     wait_exponential,
 )
 
-from .errors import OdooAuthError, OdooRPCError, OdooValidationError, TransientOdooError
+from .errors import (
+    OdooAuthError,
+    OdooNotFoundError,
+    OdooRPCError,
+    OdooSecurityError,
+    OdooValidationError,
+    TransientOdooError,
+)
+from .request_context import get_user_bearer
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +51,18 @@ class TTLCache:
         self._store[tuple(key)] = (time.time() + self.ttl, value)
 
 
+def _gateway_message(payload: object, fallback: str) -> str:
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, str) and error.strip():
+            return error.strip()
+        if isinstance(error, dict):
+            message = error.get("message")
+            if isinstance(message, str) and message.strip():
+                return message.strip()
+    return fallback
+
+
 @dataclass
 class OdooClientConfig:
     base_url: str
@@ -51,6 +71,8 @@ class OdooClientConfig:
     password: str
     timeout: int = 30
     verify_ssl: bool = True
+    gateway_path: str = "/mcp/call"
+    delegate_users: bool = False
 
 
 class OdooClient:
@@ -177,19 +199,77 @@ class OdooClient:
             args = []
         if kwargs is None:
             kwargs = {}
+        token = self._user_token()
+        if token:
+            return self._gateway(token, model, method, args, kwargs)
         return self._jsonrpc(
             "object",
             "execute_kw",
             [self.cfg.db, self.uid, self.cfg.password, model, method, args, kwargs],
         )
 
+    def _user_token(self) -> str | None:
+        if not self.cfg.delegate_users:
+            return None
+        return get_user_bearer()
+
+    def gateway_whoami(self) -> dict[str, Any]:
+        token = self._user_token()
+        if not token:
+            raise OdooAuthError("No Microsoft user token on this request")
+        result = self._gateway(token, "__gateway__", "whoami", [], {})
+        if not isinstance(result, dict) or "uid" not in result:
+            raise OdooRPCError("Invalid gateway identity")
+        return result
+
+    @retry(
+        reraise=True,
+        retry=retry_if_exception_type((httpx.ReadTimeout, httpx.ConnectError, TransientOdooError)),
+        wait=wait_exponential(multiplier=0.5, min=0.5, max=8),
+        stop=stop_after_attempt(5),
+    )
+    def _gateway(
+        self,
+        token: str,
+        model: str,
+        method: str,
+        args: list[Any],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        logger.info("odoo.gateway.call", extra={"model": model, "method": method})
+        resp = self._http.post(
+            self.cfg.gateway_path,
+            content=json.dumps({"model": model, "method": method, "args": args, "kwargs": kwargs}),
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        if resp.status_code >= 500:
+            raise TransientOdooError(f"Gateway error {resp.status_code}", code=resp.status_code)
+        try:
+            payload: object = resp.json()
+        except Exception as exc:
+            raise OdooRPCError("Invalid gateway response", code=resp.status_code) from exc
+        message = _gateway_message(payload, f"Gateway HTTP {resp.status_code}")
+        if resp.status_code == 401:
+            raise OdooAuthError(message, code=401)
+        if resp.status_code == 403:
+            raise OdooSecurityError(message, code=403)
+        if resp.status_code == 404:
+            raise OdooNotFoundError(message, code=404)
+        if resp.status_code == 400:
+            raise OdooValidationError(message, code=400)
+        if resp.status_code != 200 or not isinstance(payload, dict) or "result" not in payload:
+            raise OdooRPCError(message, code=resp.status_code)
+        return payload["result"]
+
     def models_list(
         self, *, search: str | None = None, limit: int = 50, offset: int = 0
     ) -> tuple[int, list[dict[str, Any]]]:
         cache_key = (search or "", limit, offset)
-        cached = self._models_cache.get(cache_key)
-        if cached is not None:
-            return cached  # type: ignore[no-any-return]
+        delegated = self._user_token() is not None
+        if not delegated:
+            cached = self._models_cache.get(cache_key)
+            if cached is not None:
+                return cached  # type: ignore[no-any-return]
         domain: list[Any] = []
         if search:
             domain = [["model", "ilike", search]]
@@ -199,20 +279,24 @@ class OdooClient:
         )
         items = self.execute_kw("ir.model", "read", [ids, ["model", "name"]]) if ids else []
         result = (int(total), list(items))
-        self._models_cache.set(cache_key, result)
+        if not delegated:
+            self._models_cache.set(cache_key, result)
         return result
 
     def fields_get(self, model: str) -> dict[str, Any]:
-        cached = self._fields_cache.get((model,))
-        if cached is not None:
-            return cached  # type: ignore[no-any-return]
+        delegated = self._user_token() is not None
+        if not delegated:
+            cached = self._fields_cache.get((model,))
+            if cached is not None:
+                return cached  # type: ignore[no-any-return]
         fields: dict[str, Any] = self.execute_kw(
             model,
             "fields_get",
             [],
             {"attributes": ["string", "type", "required", "readonly", "relation"]},
         )
-        self._fields_cache.set((model,), fields)
+        if not delegated:
+            self._fields_cache.set((model,), fields)
         return fields
 
     def search_read(
@@ -268,6 +352,8 @@ class OdooClient:
                 {"report_name": report_name, "docids": ids, "data": {}, "report_type": fmt},
             )
         except OdooRPCError:
+            if self._user_token():
+                raise
             # Fallback: many instances expose 'report' service; not guaranteed.
             data = self._jsonrpc("report", "render_report", [self.cfg.db, report_name, ids])
         raw = data[0] if isinstance(data, (list, tuple)) and len(data) >= 1 else data
